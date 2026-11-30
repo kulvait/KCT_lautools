@@ -54,6 +54,16 @@ def delete_large_components(mask: np.ndarray, max_size: int) -> np.ndarray:
 	return filtered_mask
 
 
+def convert_to_dtype(array, dtype):
+	"""Convert a float array to dtype, integers rounded to nearest and clipped to the range of dtype (astype would truncate and wrap)."""
+	if array.dtype == dtype:
+		return array
+	if np.issubdtype(dtype, np.integer):
+		info = np.iinfo(dtype)
+		array = np.clip(np.rint(array), info.min, info.max)
+	return array.astype(dtype)
+
+
 #    Parameters
 #    ----------
 #    frame : np.ndarray
@@ -189,9 +199,137 @@ def remove_hot_pixels(frame, iterations, filter_size, correct_threshold_abs_sigm
 		mask_corrupted_pixel = delete_large_components(mask_corrupted_pixel, large_component_minpixcount)
 		xi[mask_corrupted_pixel == False] = frame[mask_corrupted_pixel == False]
 	corrected_pixel_count = int(mask_corrupted_pixel.sum())
-	if keep_dtype and xi.dtype != frame.dtype:
-		if np.issubdtype(frame.dtype, np.integer):  # round to nearest, astype would truncate
-			info = np.iinfo(frame.dtype)
-			xi = np.clip(np.rint(xi), info.min, info.max)
-		xi = xi.astype(frame.dtype)
+	if keep_dtype:
+		xi = convert_to_dtype(xi, frame.dtype)
+	return xi, mask_corrupted_pixel, corrected_pixel_count
+
+
+#    Parameters
+#    ----------
+#    frame : np.ndarray
+#        2D image array.
+#    candidates : sequence of np.ndarray
+#        Neighbouring frames of the same series in order of preference, e.g. nearest in time first.
+#    count : int
+#        Maximal number of frames to select.
+#    tolerance : float
+#        A candidate is consistent with frame when its noise normalised difference to frame (after
+#        matching the offset) is at most tolerance times the smallest one of all candidates; frames
+#        beyond a discontinuity (moved sample, changed beam profile) differ more and are left out.
+#    subsample : int
+#        Pixel step of the statistics.
+#
+#    Returns
+#    -------
+#    indices : list of int
+#        Indices of the selected frames in candidates, in order of preference.
+#    offsets : list of float
+#        Median offsets of frame to the selected frames, reference_offsets of remove_hot_pixels_temporal
+#        (a uniform level change, e.g. of the last frame of a series, is not a discontinuity).
+def select_reference_frames(frame, candidates, count=4, tolerance=1.1, subsample=8):
+	"""Select the frames of candidates consistent with frame as references of remove_hot_pixels_temporal."""
+	if len(candidates) == 0:
+		return [], []
+	f = frame[::subsample, ::subsample].astype(np.float32)
+	noise = np.sqrt(np.maximum(f, 1.0))  # Poisson noise of counts
+	offsets, differences = [], []
+	for c in candidates:
+		d = f - c[::subsample, ::subsample]
+		offset = float(np.median(d))
+		offsets.append(offset)
+		differences.append(float(np.median(np.abs(d - offset) / noise)))
+	limit = tolerance * min(differences)
+	indices = [i for i, e in enumerate(differences) if e <= limit][:count]
+	return indices, [offsets[i] for i in indices]
+
+
+#    Parameters
+#    ----------
+#    frame : np.ndarray
+#        2D image array.
+#    reference_frames : sequence of np.ndarray
+#        Neighbouring frames of the same series consistent with frame, see select_reference_frames;
+#        at least 3 so that a hot pixel in one of them does not enter their median.
+#    reference_offsets : sequence of float | None
+#        Offsets added to reference_frames to match the level of frame, see select_reference_frames.
+#    threshold_sigma : float
+#        Pixels brighter than the median of reference_frames by more than threshold_sigma standard
+#        deviations of the noise start a hot spot. The noise is measured on the frame as a function
+#        of the intensity: robust standard deviation of the difference in 48 intensity bins (uniform
+#        in sqrt of the intensity), interpolated; this covers the detector gain and the read noise of
+#        weakly exposed pixels.
+#    grow_sigma : float
+#        The hot spot grows over connected pixels (8-neighbourhood) beyond grow_sigma, which catches
+#        the weaker halo of a spot.
+#    leave_dark_pixels : bool
+#        Correct only pixels brighter than the references and leave darker ones; by default both.
+#    keep_dtype : bool
+#        Return the cleaned frame in the dtype of frame (integers rounded to nearest and clipped to
+#        the range of the dtype) instead of float32.
+#    subsample : int
+#        Pixel step of the noise measurement.
+#
+#    Returns
+#    -------
+#    cleaned_frame : np.ndarray
+#        Frame with the hot spots replaced by the median of reference_frames, float32 (dtype of
+#        frame with keep_dtype).
+#    mask : np.ndarray (bool)
+#        Boolean mask of corrected pixels.
+#    corrected_pixel_count : int
+#        Total number of corrected pixels in the frame.
+def remove_hot_pixels_temporal(frame, reference_frames, reference_offsets=None, threshold_sigma=8.0, grow_sigma=3.0, leave_dark_pixels=False, keep_dtype=False, subsample=4):
+	"""Detect and correct transient hot pixels (zingers, cosmic rays) in a frame against its neighbours in time."""
+	if len(reference_frames) < 3:
+		raise ValueError(f"remove_hot_pixels_temporal needs at least 3 reference frames, got {len(reference_frames)}")
+	if reference_offsets is None:
+		reference_offsets = [0.0] * len(reference_frames)
+	xi = frame.astype(np.float32)
+	reference = np.empty_like(xi)
+	z_dev = np.empty_like(xi)  # difference to the reference, then in units of the noise
+	# In strips of rows: small temporaries, full frame ones are slower and threads wait for memory
+	strips = [slice(y, y + 64) for y in range(0, xi.shape[0], 64)]
+	for rows in strips:
+		r = [f[rows].astype(np.float32) + np.float32(o) for f, o in zip(reference_frames, reference_offsets)]
+		# Median of the references, of 3 and 4 frames by minima and maxima (10x faster than np.median)
+		if len(r) == 3:
+			ref = np.maximum(np.minimum(r[0], r[1]), np.minimum(np.maximum(r[0], r[1]), r[2]))
+		elif len(r) == 4:
+			ref = (r[0] + r[1] + r[2] + r[3] - np.minimum(np.minimum(r[0], r[1]), np.minimum(r[2], r[3]))
+				- np.maximum(np.maximum(r[0], r[1]), np.maximum(r[2], r[3]))) * np.float32(0.5)
+		else:
+			ref = np.median(np.stack(r), axis=0)
+		reference[rows] = ref
+		z_dev[rows] = xi[rows] - ref
+	# Noise as a function of the intensity: robust standard deviation of the difference in bins
+	ref_sub = reference[::subsample, ::subsample].ravel()
+	dif_sub = np.abs(z_dev[::subsample, ::subsample]).ravel()
+	sqrt_max = np.sqrt(max(float(reference.max()), 1e-30))
+	bins = np.digitize(ref_sub, np.linspace(0.0, sqrt_max, 49) ** 2)
+	order = np.argsort(bins, kind="stable")
+	starts = np.searchsorted(bins[order], np.arange(bins.max() + 2))
+	levels, sigmas = [], []
+	for b in range(bins.max() + 1):
+		in_bin = order[starts[b]:starts[b + 1]]
+		if len(in_bin) >= 100:
+			levels.append(np.median(ref_sub[in_bin]))
+			sigmas.append(max(np.median(dif_sub[in_bin]) * 1.4826, 1e-6))
+	if len(levels) == 0:  # tiny frame: one global value
+		levels, sigmas = [0.0], [max(np.median(dif_sub) * 1.4826, 1e-6)]
+	# Interpolated noise as a table over sqrt of the intensity (np.interp per pixel is slow)
+	lut_scale = np.float32(1023 / sqrt_max)
+	lut = (1.0 / np.interp((np.arange(1024) / lut_scale) ** 2, levels, sigmas)).astype(np.float32)
+	for rows in strips:
+		z = z_dev[rows] * lut[(np.sqrt(np.maximum(reference[rows], 0.0)) * lut_scale + 0.5).astype(np.intp)]
+		z_dev[rows] = z if leave_dark_pixels else np.abs(z)
+	# Hysteresis: components above grow_sigma containing a pixel above threshold_sigma
+	labels, num = ndi.label(z_dev > grow_sigma, structure=np.ones((3, 3), dtype=bool))
+	seeded = np.zeros(num + 1, dtype=bool)
+	seeded[labels[z_dev > threshold_sigma]] = True
+	seeded[0] = False
+	mask_corrupted_pixel = seeded[labels]
+	xi[mask_corrupted_pixel] = reference[mask_corrupted_pixel]
+	corrected_pixel_count = int(mask_corrupted_pixel.sum())
+	if keep_dtype:
+		xi = convert_to_dtype(xi, frame.dtype)
 	return xi, mask_corrupted_pixel, corrected_pixel_count

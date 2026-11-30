@@ -63,6 +63,16 @@ Hot pixel / zinger removal tool for 2D/3D image stacks.
 	
 	   This approach is also used in the ALgotom framework, which uses relative thresholding and suggests range [0.05, 0.1].
 	
+	3) Temporal filtering (--method temporal):
+	   Compares each frame with the median of up to window-1 neighbouring frames of the series
+	   (projections, flat fields), level matched; neighbours beyond a discontinuity are left out,
+	   first and last frames use one side. Pixels above --temporal-threshold-sigma standard
+	   deviations of the noise (measured per frame as a function of intensity) start a spot, which
+	   grows over connected pixels above --temporal-grow-sigma (halo). Spots are replaced by the
+	   median of the neighbours, so the texture of the frame is kept and edges are not touched.
+	   Frames with less than 3 consistent neighbours use the spatial filtering with the options
+	   below. Does not see defects constant in time.
+	
 	Thresholding strategies
 	-----------------------
 	Outlier detection is based on deviation from the filtered estimate.
@@ -104,7 +114,7 @@ Hot pixel / zinger removal tool for 2D/3D image stacks.
 """
 
 import argparse
-from lautools import remove_hot_pixels
+from lautools.preprocess import remove_hot_pixels, select_reference_frames, remove_hot_pixels_temporal
 from denpy import DEN 
 from denpy import ZAR
 from denpy import ZARZS  # zip store that threads read and write in parallel
@@ -145,6 +155,7 @@ inputArray = None
 outputArray = None
 maskOutputArray = None
 outputType = np.float32
+zdim = 0
 
 # Global write_lock for workers
 write_lock = None
@@ -153,42 +164,81 @@ def init_worker(l):
 	global write_lock
 	write_lock = l 
 
+def readFrame(ARG, k):
+	# no lock: zarr reads in parallel, DEN reads open the file each time
+	if inputIsZarr:
+		return inputArray[k]
+	return DEN.getFrame(ARG.inputFile, k)
+
+def removeHotPixelsSpatial(ARG, f):
+	return remove_hot_pixels(frame=f, iterations=ARG.filter_iterations, filter_size=ARG.filter_size, correct_threshold_abs_sigma=ARG.filter_threshold_abs_sigma, correct_threshold_abs=ARG.filter_threshold_abs, correct_threshold_rel_sigma=ARG.filter_threshold_rel_sigma, correct_threshold_rel=ARG.filter_threshold_rel, correct_threshold_local=ARG.filter_threshold_loc, correct_threshold_local_sigma=ARG.filter_threshold_loc_sigma, zinger_algorithm=ARG.zinger_algorithm, leave_dark_pixels=ARG.leave_dark_pixels, keep_dtype=ARG.keep_input_dtype, local_scale=ARG.local_scale)
+
 # Lock is protected by finally clause to avoid deadlocks
+def writeFrame(ARG, k, f_filtered, f_corrupted_pixel):
+	f_filtered = f_filtered.astype(outputType)  # already outputType with --keep-input-dtype
+	f_corrupted_pixel = f_corrupted_pixel.astype(np.uint8)
+	# Write (locked)
+	if outputIsZarr == True:
+		outputArray[k] = f_filtered
+	if ARG.output_mask is not None and maskIsZarr == True:
+		maskOutputArray[k] = f_corrupted_pixel
+	# --- Determine if we need synchronization ---
+	needs_sync = (not outputIsZarr) or (
+		ARG.output_mask is not None and not maskIsZarr
+	)
+	if needs_sync:  # DEN output: under the lock with threads, directly with -j 0 (no lock)
+		if write_lock:
+			write_lock.acquire()
+		try:
+			if not outputIsZarr:
+				DEN.writeFrame(ARG.outputFile, k, f_filtered, force=True)
+			if ARG.output_mask is not None and not maskIsZarr:
+				DEN.writeFrame(ARG.output_mask, k, f_corrupted_pixel.astype(np.uint8), force=True)
+		finally:
+			if write_lock:
+				write_lock.release()
+	if not f_corrupted_pixel.any():
+		log.info("Frame %d in '%s' has no detected outliers."%(k, ARG.outputFile))
+
 def processFrame(ARG, k):
 	try:
-		# Read (no lock unless DEN requires one)
-		if inputIsZarr:
-			f = inputArray[k]
-		else:
-			f = DEN.getFrame(ARG.inputFile, k)
-		f_filtered, f_corrupted_pixel, corrected_pixels = remove_hot_pixels(frame=f, iterations=ARG.filter_iterations, filter_size=ARG.filter_size, correct_threshold_abs_sigma=ARG.filter_threshold_abs_sigma, correct_threshold_abs=ARG.filter_threshold_abs, correct_threshold_rel_sigma=ARG.filter_threshold_rel_sigma, correct_threshold_rel=ARG.filter_threshold_rel, correct_threshold_local=ARG.filter_threshold_loc, correct_threshold_local_sigma=ARG.filter_threshold_loc_sigma, zinger_algorithm=ARG.zinger_algorithm, leave_dark_pixels=ARG.leave_dark_pixels, keep_dtype=ARG.keep_input_dtype, local_scale=ARG.local_scale)
-		f_filtered = f_filtered.astype(outputType)  # already outputType with --keep-input-dtype
-		f_corrupted_pixel = f_corrupted_pixel.astype(np.uint8)
-		# Write (locked)
-		if outputIsZarr == True:
-			outputArray[k] = f_filtered
-		if ARG.output_mask is not None and maskIsZarr == True:
-			maskOutputArray[k] = f_corrupted_pixel
-		# --- Determine if we need synchronization ---
-		needs_sync = (not outputIsZarr) or (
-			ARG.output_mask is not None and not maskIsZarr
-		)
-		if needs_sync:  # DEN output: under the lock with threads, directly with -j 0 (no lock)
-			if write_lock:
-				write_lock.acquire()
-			try:
-				if not outputIsZarr:
-					DEN.writeFrame(ARG.outputFile, k, f_filtered, force=True)
-				if ARG.output_mask is not None and not maskIsZarr:
-					DEN.writeFrame(ARG.output_mask, k, f_corrupted_pixel.astype(np.uint8), force=True)
-			finally:
-				if write_lock:
-					write_lock.release()
-		if corrected_pixels == 0:
-			log.info("Frame %d in '%s' has no detected outliers."%(k, ARG.outputFile))
-		return {"k": k, "pixels": corrected_pixels, "error": None}
+		f_filtered, f_corrupted_pixel, corrected_pixels = removeHotPixelsSpatial(ARG, readFrame(ARG, k))
+		writeFrame(ARG, k, f_filtered, f_corrupted_pixel)
+		return [{"k": k, "pixels": corrected_pixels, "error": None}]
 	except Exception:
-		return {"k": k, "pixels": 0, "error": traceback.format_exc()}
+		return [{"k": k, "pixels": 0, "error": traceback.format_exc()}]
+
+# Temporal method for the frames k0 <= k < k1: each frame against up to temporal_window - 1 of its
+# neighbours within temporal_window - 1 frames, consistent ones nearest in time first (select_reference_frames),
+# so that first and last frames and frames at a discontinuity use the frames on their side. Frames with
+# less than 3 consistent neighbours fall back to the spatial method. Frames are read once per chunk.
+def processChunk(ARG, k0, k1):
+	results = []
+	reach = ARG.temporal_window - 1
+	frames = {}
+	for k in range(k0, k1):
+		try:
+			lo, hi = max(0, k - reach), min(zdim, k + reach + 1)
+			for j in [j for j in frames if j < lo]:
+				del frames[j]
+			for j in range(lo, hi):
+				if j not in frames:
+					frames[j] = readFrame(ARG, j)
+			neighbours = sorted((j for j in range(lo, hi) if j != k), key=lambda j: (abs(j - k), j))
+			indices, offsets = select_reference_frames(frames[k], [frames[j] for j in neighbours], count=reach, tolerance=ARG.temporal_tolerance)
+			references = [neighbours[i] for i in indices]
+			if len(references) >= 3:
+				f_filtered, f_corrupted_pixel, corrected_pixels = remove_hot_pixels_temporal(frames[k], [frames[j] for j in references], offsets, threshold_sigma=ARG.temporal_threshold_sigma, grow_sigma=ARG.temporal_grow_sigma, leave_dark_pixels=ARG.leave_dark_pixels, keep_dtype=ARG.keep_input_dtype)
+				fallback = False
+			else:
+				log.warning("Frame %d: only %d of the frames %d-%d are consistent with it %s, using the spatial method."%(k, len(references), lo, hi - 1, references))
+				f_filtered, f_corrupted_pixel, corrected_pixels = removeHotPixelsSpatial(ARG, frames[k])
+				fallback = True
+			writeFrame(ARG, k, f_filtered, f_corrupted_pixel)
+			results.append({"k": k, "pixels": corrected_pixels, "error": None, "references": references, "fallback": fallback})
+		except Exception:
+			results.append({"k": k, "pixels": 0, "error": traceback.format_exc()})
+	return results
 
 class FakeAsyncResult:
 	def __init__(self, value):
@@ -198,9 +248,9 @@ class FakeAsyncResult:
 
 def validate_thresholds(ARG):
 	# Check if at least one threshold is set
-	if not any([ARG.filter_threshold_abs, ARG.filter_threshold_rel,
+	if all(t is None for t in [ARG.filter_threshold_abs, ARG.filter_threshold_rel,
 				ARG.filter_threshold_abs_sigma, ARG.filter_threshold_rel_sigma, ARG.filter_threshold_loc, ARG.filter_threshold_loc_sigma]):
-		log.warning("No threshold specified, defaulting to --filter-threshold-abs-sigma 3.0")
+		log.warning("No threshold specified, defaulting to --filter-threshold-abs-sigma 3.0%s"%(" (spatial fallback of the temporal method)" if ARG.method == "temporal" else ""))
 		ARG.filter_threshold_abs_sigma = 3.0
 
 def main():
@@ -211,11 +261,17 @@ def main():
 		"  removeHotPixels.py input.den output.den --filter-size 5 --filter-threshold-abs-sigma 3 --filter-iterations 1\n"
 		"  removeHotPixels.py input.zarr:/volume output.zarr:/volume --filter-size 5 --filter-threshold-rel 0.1 --zinger-algorithm\n"
 		"  removeHotPixels.py input.den output.zarr:/volume --filter-size 5 --filter-threshold-rel-sigma 3\n"
+		"  removeHotPixels.py raw.zar:/img img_clean.den --method temporal --filter-threshold-loc-sigma 5\n"
 	)
 	
 	parser.add_argument("inputFile", help="Input array to filter, DEN or Zarr format. For Zarr use /path/to/store:/array/path, without ':' it is interpreted as DEN file.")
 	parser.add_argument("outputFile", help="Output array, DEN or Zarr format. For Zarr use /path/to/store:/array/path, without ':' it is interpreted as DEN file.")
 	parser.add_argument("--output-mask", help="Output array for the binary mask of detected outliers. Output is np.uint8 array where 1 indicates processed pixel while 0 is unchanged pixel. For Zarr use /path/to/store:/array/path, without ':' it is interpreted as DEN file.", default=None)
+	parser.add_argument("--method", choices=["spatial", "temporal"], default="spatial", help="spatial: compare each pixel with a filter of its frame (options --filter-*, --zinger-algorithm, --local-scale). temporal: compare each frame with the median of its neighbouring frames, for series of frames of a slowly changing scene (projections, flat fields); frames with less than 3 consistent neighbours use the spatial method.")
+	parser.add_argument("--temporal-window", type=int, default=5, help="Temporal method: number of frames of the median window, the frame and window-1 nearest consistent frames within window-1 frames; at least 4.")
+	parser.add_argument("--temporal-threshold-sigma", type=float, default=8.0, help="Temporal method: a hot spot starts at pixels deviating from the median of the neighbouring frames by more than this number of robust standard deviations of the noise normalised difference.")
+	parser.add_argument("--temporal-grow-sigma", type=float, default=3.0, help="Temporal method: hot spots grow over connected pixels deviating by more than this number of standard deviations (halo of a spot).")
+	parser.add_argument("--temporal-tolerance", type=float, default=1.1, help="Temporal method: a neighbouring frame is consistent when its noise normalised difference to the frame, after matching the offset, is at most this times the smallest one; frames beyond a discontinuity are left out.")
 	parser.add_argument("--filter-size", type=int, default=5, help="Size parameter to the scipy.ndimage.median_filter or Zinger kernel size.")
 	parser.add_argument("--filter-threshold-abs", type=float, default=None, help="Absolute threshold to substitute data.")
 	parser.add_argument("--filter-threshold-rel", type=float, default=None, help="Relative threshold to substitute data.")
@@ -238,6 +294,8 @@ def main():
 	parser.add_argument("--keep-input-dtype", help="Keep input data type in output, otherwise output is float32.", action="store_true")
 	parser.add_argument("--verbose", help="increase output verbosity", action="store_true")
 	ARG = parser.parse_args()
+	if ARG.temporal_window < 4:
+		parser.error("--temporal-window must be at least 4 (3 neighbouring frames)")
 	validate_thresholds(ARG)
 	
 	global inputArray
@@ -247,6 +305,7 @@ def main():
 	global maskOutputArray
 	global maskIsZarr
 	global outputType
+	global zdim
 	zarOutputStore = maskZarOutputStore = None  # Zarr output stores, zip stores are closed at the end
 	
 	if ":" in ARG.inputFile:
@@ -327,11 +386,11 @@ def main():
 			maskZarTokens = ARG.output_mask.split(":", 1)
 			maskZarStorePath = maskZarTokens[0]
 			maskZarPath = maskZarTokens[1]
+			if maskZarPath == "/":
+				maskZarPath = ""
 			if outputZarStorePath is not None and maskZarStorePath == outputZarStorePath:
 				maskZarOutputStore = zarOutputStore
 			else:
-				if maskZarPath == "/":
-					maskZarPath = ""
 				if maskZarStorePath.endswith(".zip") or maskZarStorePath.endswith(".zar"):
 					maskZarOutputStore = ZARZS.ZipStore(maskZarStorePath, mode="a")
 					maskZarOutputStore._sync_open() # After this fix might be removed https://github.com/zarr-developers/zarr-python/issues/3846
@@ -367,6 +426,8 @@ def main():
 			DEN.writeEmptyDEN(ARG.output_mask, dimspec, force=True, elementtype=np.dtype('<u1'))
 	
 	log.info(f"Starting processing file '{ARG.inputFile}' containing {zdim} frames of size {xdim}x{ydim} to produce '{ARG.outputFile}'")
+	if ARG.method == "temporal":
+		log.info(f"Temporal method: window {ARG.temporal_window}, threshold {ARG.temporal_threshold_sigma} sigma, grow {ARG.temporal_grow_sigma} sigma, tolerance {ARG.temporal_tolerance}; spatial fallback:")
 	log.info(f"Filter size: {ARG.filter_size}, iterations: {ARG.filter_iterations}, zinger algorithm: {ARG.zinger_algorithm}, local scale: {ARG.local_scale}, leave dark pixels: {ARG.leave_dark_pixels}, keep input dtype: {ARG.keep_input_dtype}")
 	# Threshold information
 	if ARG.filter_threshold_abs is not None:
@@ -390,17 +451,22 @@ def main():
 	else:
 		log.info("Starting threadpool of %d threads, optimal value multiprocessing.cpu_count()=%d"%(ARG.j, multiprocessing.cpu_count()))
 	
+	# tasks: single frames, consecutive frames for the temporal method (each read once per chunk, the
+	# window - 1 frames on each side of a chunk twice)
+	if ARG.method == "temporal":
+		chunk = max(16, -(-zdim // max(ARG.j, 1)))
+		tasks = [(processChunk, (ARG, k0, min(k0 + chunk, zdim))) for k0 in range(0, zdim, chunk)]
+	else:
+		tasks = [(processFrame, (ARG, k)) for k in range(zdim)]
 	results = []
 	if ARG.j == 0:
-		for k in range(zdim):
-			res = processFrame(ARG, k)
-			results.append(FakeAsyncResult(res))
+		for fn, args in tasks:
+			results.append(FakeAsyncResult(fn(*args)))
 	else:
 		lock = Lock()
 		tp = Pool(processes=ARG.j, initializer=init_worker, initargs=(lock,))
-		for k in range(zdim):
-			res = tp.apply_async(processFrame, args=(ARG, k))
-			results.append(res)
+		for fn, args in tasks:
+			results.append(tp.apply_async(fn, args=args))
 		tp.close()
 		tp.join()
 	# complete the zip stores (each once; the mask may share the store of the output)
@@ -408,19 +474,24 @@ def main():
 		store.close()
 	
 	errors = []
+	fallback_frames = []
 	total_pixels_corrected = 0
 	total_frames_sucessful = 0
 	for result in results:
-		r = result.get()
-		k = r["k"]
-		if r["error"] is not None:
-			errors.append((r["k"], r["error"]))
-		else:
+		for r in result.get():
+			if r["error"] is not None:
+				errors.append((r["k"], r["error"]))
+				continue
 			total_pixels_corrected += r["pixels"]
 			total_frames_sucessful += 1
+			if r.get("fallback"):
+				fallback_frames.append(r["k"])
 			if ARG.verbose:
 				corrected_fraction = r["pixels"] / frameSize
-				log.info("Frame %d: %d pixels corrected, fraction: %.2f%%"%(r["k"], r["pixels"], corrected_fraction*100))
+				references = " against frames %s%s"%(r["references"], " (spatial fallback)" if r["fallback"] else "") if "references" in r else ""
+				log.info("Frame %d: %d pixels corrected, fraction: %.4f%%%s"%(r["k"], r["pixels"], corrected_fraction*100, references))
+	if ARG.method == "temporal":
+		log.info("Temporal method: %d/%d frames with the spatial fallback %s"%(len(fallback_frames), zdim, sorted(fallback_frames)))
 	
 	if len(errors) > 0:
 		log.error(f"{zdim - total_frames_sucessful}/{zdim} frames raised the following exceptions:")
@@ -443,3 +514,7 @@ def main():
 	minutes = minutes % 60
 	formatted_time = f"{hours}h {minutes}m {seconds:.2f}s" if hours > 0 else (f"{minutes}m {seconds:.2f}s" if minutes > 0 else f"{seconds:.2f}s")
 	log.info("END removeHotPixels, elapsed time: %s."%(formatted_time,))
+	return 1 if len(errors) > 0 else 0  # exit status of the entry point
+
+if __name__ == "__main__":
+	sys.exit(main())
