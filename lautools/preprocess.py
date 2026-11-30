@@ -62,14 +62,20 @@ def delete_large_components(mask: np.ndarray, max_size: int) -> np.ndarray:
 #        Number of iterations to apply the filter.
 #    filter_size : int
 #        Size of the median or Zinger kernel.
-#    correct_threshold_abs_sigma : float
-#        Number of standard deviations for absolute thresholding.
+#    correct_threshold_abs_sigma : float | None
+#        Number of standard deviations (robust: 1.4826 * MAD) of the difference to the filtered frame.
+#        Without any threshold given, 3.0.
 #    correct_threshold_abs : float | None
-#        Absolute value threshold (overrides sigma if set).
+#        Absolute value threshold of the difference.
 #    correct_threshold_rel_sigma : float | None
-#        Number of standard deviations for relative thresholding.
+#        Number of standard deviations (robust) for relative thresholding.
 #    correct_threshold_rel : float | None
-#        Relative threshold (overrides sigma if set).
+#        Relative threshold.
+#    correct_threshold_local_sigma : float | None
+#        Number of standard deviations (robust) of the difference relative to its local median in a
+#        window of 2 * filter_size - 1 pixels.
+#    correct_threshold_local : float | None
+#        Threshold of the difference relative to its local median.
 #    zinger_algorithm : bool
 #        Use Zinger-style directional filter instead of median.
 #    filter_large_components : bool
@@ -78,6 +84,9 @@ def delete_large_components(mask: np.ndarray, max_size: int) -> np.ndarray:
 #        Maximum pixel count of components to keep.
 #    epsilon : float
 #        Small constant to avoid division by zero in relative threshold.
+#    leave_dark_pixels : bool
+#        Correct only pixels brighter than the filtered frame (hot pixels, zingers) and leave darker
+#        ones, e.g. dark texture; by default both (darker ones may be defective pixel readings).
 #
 #    Returns
 #    -------
@@ -87,22 +96,15 @@ def delete_large_components(mask: np.ndarray, max_size: int) -> np.ndarray:
 #        Boolean mask of corrected pixels.
 #    corrected_pixel_count : int
 #        Total number of corrected pixels in the frame.
-def remove_hot_pixels(frame, iterations, filter_size, correct_threshold_abs_sigma=3.0, correct_threshold_abs=None, correct_threshold_rel_sigma=None, correct_threshold_rel=None, correct_threshold_local=None, correct_threshold_local_sigma=None, zinger_algorithm=False, filter_large_components=False, large_component_minpixcount=10, epsilon=1e-6):
+def remove_hot_pixels(frame, iterations, filter_size, correct_threshold_abs_sigma=None, correct_threshold_abs=None, correct_threshold_rel_sigma=None, correct_threshold_rel=None, correct_threshold_local=None, correct_threshold_local_sigma=None, zinger_algorithm=False, filter_large_components=False, large_component_minpixcount=10, epsilon=1e-6, leave_dark_pixels=False):
 	"""Detect and correct hot pixels in a 2D image frame using median or Zinger filtering."""
-	assert any([
-	correct_threshold_abs_sigma is not None,
-	correct_threshold_abs is not None,
-	correct_threshold_rel_sigma is not None,
-	correct_threshold_rel is not None,
-	correct_threshold_local is not None,
-	correct_threshold_local_sigma is not None,
-]), "At least one threshold must be set"
-#	log.info("Starting hot pixel removal")
-#	log.info("iterations=%d, filter_size=%d, zinger_algorithm=%s"%(iterations, filter_size, zinger_algorithm))
-#	if filter_large_components:
-#		log.info("filter_large_components=%s, large_component_minpixcount=%d"%(filter_large_components, large_component_minpixcount))
-#	log.info("correct_threshold_abs_sigma=%s, correct_threshold_abs=%s, correct_threshold_rel_sigma=%s, correct_threshold_rel=%s, epsilon=%.2e"%(str(correct_threshold_abs_sigma), str(correct_threshold_abs), str(correct_threshold_rel_sigma), str(correct_threshold_rel), epsilon))
+	if all(t is None for t in (correct_threshold_abs_sigma, correct_threshold_abs, correct_threshold_rel_sigma,
+							   correct_threshold_rel, correct_threshold_local, correct_threshold_local_sigma)):
+		correct_threshold_abs_sigma = 3.0
 	xi = frame.astype(np.float32)
+	# Smallest scale of a difference: one count for integer data (a local median of |difference| is 0
+	# in flat or clipped areas, dividing by epsilon would make any count an outlier)
+	scale_floor = 1.0 if np.issubdtype(frame.dtype, np.integer) else epsilon
 	if zinger_algorithm:
 		# Zinger algorithm described in https://opg.optica.org/oe/fulltext.cfm?uri=oe-29-12-17849
 		if filter_size % 2 == 0:
@@ -125,33 +127,35 @@ def remove_hot_pixels(frame, iterations, filter_size, correct_threshold_abs_sigm
 		else:
 			frame_filtered = median_filter(xi, size=filter_size, mode="reflect")
 		frame_dif = xi - frame_filtered
-		frame_dif_rel = frame_dif / (np.abs(frame_filtered) + epsilon)# Increase detection sensitivity for low-intensity pixels
-		#Local filtering of the difference to reduce influence of large-scale variations
-		#frame_dif_med = median_filter(np.abs(frame_dif), size=filter_size, mode="reflect")
-		#frame_dif_rel = frame_dif / (frame_dif_med + epsilon)
-		
+		# Deviation tested against the thresholds: both directions, brighter pixels only with leave_dark_pixels
+		frame_dev = np.maximum(frame_dif, 0) if leave_dark_pixels else np.abs(frame_dif)
 		flt = np.zeros_like(xi, dtype=bool)
 		if correct_threshold_abs_sigma is not None:
-			frame_dif_std = np.std(np.abs(frame_dif))
-			#frame_dif_std = np.median(np.abs(frame_dif)) * 1.4826 # Robust estimate of std from median absolute deviation
-			flt |= np.abs(frame_dif) > correct_threshold_abs_sigma * frame_dif_std
+			# Robust standard deviation (MAD): the outliers do not inflate it
+			frame_dif_sigma = max(np.median(np.abs(frame_dif)) * 1.4826, scale_floor)
+			flt |= frame_dev > correct_threshold_abs_sigma * frame_dif_sigma
 		if correct_threshold_abs is not None:
-			flt |= np.abs(frame_dif) > correct_threshold_abs
-		if correct_threshold_rel_sigma is not None:
-			#frame_dif_rel_std = np.std(np.abs(frame_dif_rel)) ... use MAD due to unstable division by potentially small values
-			frame_dif_rel_mad = np.median(np.abs(frame_dif_rel)) * 1.4826 # Robust estimate of std from median absolute deviation
-			flt |= np.abs(frame_dif_rel) > correct_threshold_rel_sigma * frame_dif_rel_mad
-		if correct_threshold_rel is not None:
-			flt |= np.abs(frame_dif_rel) > correct_threshold_rel
+			flt |= frame_dev > correct_threshold_abs
+		if correct_threshold_rel_sigma is not None or correct_threshold_rel is not None:
+			frame_dev_rel = frame_dev / (np.abs(frame_filtered) + epsilon) # Increase detection sensitivity for low-intensity pixels
+			if correct_threshold_rel_sigma is not None:
+				frame_dif_rel_mad = np.median(np.abs(frame_dif) / (np.abs(frame_filtered) + epsilon)) * 1.4826 # MAD, division by small values makes the std unstable
+				flt |= frame_dev_rel > correct_threshold_rel_sigma * frame_dif_rel_mad
+			if correct_threshold_rel is not None:
+				flt |= frame_dev_rel > correct_threshold_rel
 		if correct_threshold_local_sigma is not None or correct_threshold_local is not None:
-			frame_dif_med = median_filter(np.abs(frame_dif), size=2*filter_size, mode="reflect")
-			frame_dif_local = frame_dif / (frame_dif_med + epsilon) # Local relative difference to adapt to local variations in the image
+			# Local scale: median of |difference| in a centred (odd) window, at least scale_floor
+			frame_dif_med = median_filter(np.abs(frame_dif), size=2 * filter_size - 1, mode="reflect")
+			varying = frame_dif_med > scale_floor  # not flat: the local scale is measured
+			frame_dif_med = np.maximum(frame_dif_med, scale_floor)
+			frame_dev_local = frame_dev / frame_dif_med # Local relative difference to adapt to local variations in the image
 			if correct_threshold_local_sigma is not None:
-				#frame_dif_local_std = np.std(np.abs(frame_dif_local)) ... use MAD due to unstable division by potentially small values
-				frame_dif_local_mad = np.median(np.abs(frame_dif_local)) * 1.4826
-				flt |= np.abs(frame_dif_local) > correct_threshold_local_sigma * frame_dif_local_mad
+				# MAD of the normalised difference where the image varies (flat areas, normalised 0,
+				# would pull it to 0 and flag all texture); about 1 by construction
+				frame_dif_local_mad = np.median(np.abs(frame_dif[varying]) / frame_dif_med[varying]) * 1.4826 if varying.any() else 1.0
+				flt |= frame_dev_local > correct_threshold_local_sigma * max(frame_dif_local_mad, epsilon)
 			if correct_threshold_local is not None:
-				flt |= np.abs(frame_dif_local) > correct_threshold_local
+				flt |= frame_dev_local > correct_threshold_local
 		xi[flt] = frame_filtered[flt]
 		mask_corrupted_pixel |= flt
 	if filter_large_components:
@@ -159,4 +163,3 @@ def remove_hot_pixels(frame, iterations, filter_size, correct_threshold_abs_sigm
 		xi[mask_corrupted_pixel == False] = frame[mask_corrupted_pixel == False]
 	corrected_pixel_count = int(mask_corrupted_pixel.sum())
 	return xi, mask_corrupted_pixel, corrected_pixel_count
-

@@ -161,8 +161,10 @@ def processFrame(ARG, k):
 			f = inputArray[k]
 		else:
 			f = DEN.getFrame(ARG.inputFile, k)
-		# Signature is def remove_hot_pixels(frame, iterations, filter_size, correct_threshold_abs_sigma=3.0, correct_threshold_abs=None, correct_threshold_rel_sigma=None, correct_threshold_rel=None, zinger_algorithm=False, filter_large_components=False, large_component_minpixcount=10, epsilon=1e-6):
-		f_filtered, f_corrupted_pixel, corrected_pixels = remove_hot_pixels(frame=f, iterations=ARG.filter_iterations, filter_size=ARG.filter_size, correct_threshold_abs_sigma=ARG.filter_threshold_abs_sigma, correct_threshold_abs=ARG.filter_threshold_abs, correct_threshold_rel_sigma=ARG.filter_threshold_rel_sigma, correct_threshold_rel=ARG.filter_threshold_rel, correct_threshold_local=ARG.filter_threshold_loc, correct_threshold_local_sigma=ARG.filter_threshold_loc_sigma, zinger_algorithm=ARG.zinger_algorithm)
+		f_filtered, f_corrupted_pixel, corrected_pixels = remove_hot_pixels(frame=f, iterations=ARG.filter_iterations, filter_size=ARG.filter_size, correct_threshold_abs_sigma=ARG.filter_threshold_abs_sigma, correct_threshold_abs=ARG.filter_threshold_abs, correct_threshold_rel_sigma=ARG.filter_threshold_rel_sigma, correct_threshold_rel=ARG.filter_threshold_rel, correct_threshold_local=ARG.filter_threshold_loc, correct_threshold_local_sigma=ARG.filter_threshold_loc_sigma, zinger_algorithm=ARG.zinger_algorithm, leave_dark_pixels=ARG.leave_dark_pixels)
+		if np.issubdtype(outputType, np.integer):  # round, astype would truncate (--keep-input-dtype)
+			info = np.iinfo(outputType)
+			f_filtered = np.clip(np.rint(f_filtered), info.min, info.max)
 		f_filtered = f_filtered.astype(outputType)
 		f_corrupted_pixel = f_corrupted_pixel.astype(np.uint8)
 		# Write (locked)
@@ -174,8 +176,9 @@ def processFrame(ARG, k):
 		needs_sync = (not outputIsZarr) or (
 			ARG.output_mask is not None and not maskIsZarr
 		)
-		if write_lock and needs_sync:
-			write_lock.acquire()
+		if needs_sync:  # DEN output: under the lock with threads, directly with -j 0 (no lock)
+			if write_lock:
+				write_lock.acquire()
 			try:
 				if not outputIsZarr:
 					DEN.writeFrame(ARG.outputFile, k, f_filtered, force=True)
@@ -224,6 +227,7 @@ def main():
 	parser.add_argument("--filter-threshold-rel-sigma", type=float, default=None, help="Number of standard deviations of relative difference to substitute data.")
 	parser.add_argument("--filter-threshold-loc-sigma", type=float, default=None, help="Number of standard deviations of local median weighted differences to substitute data.")
 	parser.add_argument("--filter-iterations", type=int, default=1, help="Number of iterations.")
+	parser.add_argument("--leave-dark-pixels", action="store_true", help="Correct only pixels brighter than the filtered frame (hot pixels, zingers) and leave darker ones; by default both are corrected (darker ones may be defective pixel readings).")
 	parser.add_argument("--zinger-algorithm", help="Use Zinger correction algorithm described in https://opg.optica.org/oe/fulltext.cfm?uri=oe-29-12-17849", action="store_true")
 	parser.add_argument('--zarr-compression', type=str,
 						choices=['none', 'zstd', 'lz4', 'gzip', 'blosc', 'blosc-blosclz',
