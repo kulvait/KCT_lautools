@@ -161,7 +161,7 @@ def processFrame(ARG, k):
 			f = inputArray[k]
 		else:
 			f = DEN.getFrame(ARG.inputFile, k)
-		f_filtered, f_corrupted_pixel, corrected_pixels = remove_hot_pixels(frame=f, iterations=ARG.filter_iterations, filter_size=ARG.filter_size, correct_threshold_abs_sigma=ARG.filter_threshold_abs_sigma, correct_threshold_abs=ARG.filter_threshold_abs, correct_threshold_rel_sigma=ARG.filter_threshold_rel_sigma, correct_threshold_rel=ARG.filter_threshold_rel, correct_threshold_local=ARG.filter_threshold_loc, correct_threshold_local_sigma=ARG.filter_threshold_loc_sigma, zinger_algorithm=ARG.zinger_algorithm, leave_dark_pixels=ARG.leave_dark_pixels, keep_dtype=ARG.keep_input_dtype)
+		f_filtered, f_corrupted_pixel, corrected_pixels = remove_hot_pixels(frame=f, iterations=ARG.filter_iterations, filter_size=ARG.filter_size, correct_threshold_abs_sigma=ARG.filter_threshold_abs_sigma, correct_threshold_abs=ARG.filter_threshold_abs, correct_threshold_rel_sigma=ARG.filter_threshold_rel_sigma, correct_threshold_rel=ARG.filter_threshold_rel, correct_threshold_local=ARG.filter_threshold_loc, correct_threshold_local_sigma=ARG.filter_threshold_loc_sigma, zinger_algorithm=ARG.zinger_algorithm, leave_dark_pixels=ARG.leave_dark_pixels, keep_dtype=ARG.keep_input_dtype, local_scale=ARG.local_scale)
 		f_filtered = f_filtered.astype(outputType)  # already outputType with --keep-input-dtype
 		f_corrupted_pixel = f_corrupted_pixel.astype(np.uint8)
 		# Write (locked)
@@ -224,6 +224,7 @@ def main():
 	parser.add_argument("--filter-threshold-rel-sigma", type=float, default=None, help="Number of standard deviations of relative difference to substitute data.")
 	parser.add_argument("--filter-threshold-loc-sigma", type=float, default=None, help="Number of standard deviations of local median weighted differences to substitute data.")
 	parser.add_argument("--filter-iterations", type=int, default=1, help="Number of iterations.")
+	parser.add_argument("--local-scale", choices=["mean", "median", "block"], default="mean", help="Local scale of the difference for --filter-threshold-loc(-sigma): mean of |difference| (clipped at 5 robust standard deviations) in a window of 2*filter_size-1 pixels (fast), median in that window (slow, the previous behaviour), or median of 16x16 tiles (fast).")
 	parser.add_argument("--leave-dark-pixels", action="store_true", help="Correct only pixels brighter than the filtered frame (hot pixels, zingers) and leave darker ones; by default both are corrected (darker ones may be defective pixel readings).")
 	parser.add_argument("--zinger-algorithm", help="Use Zinger correction algorithm described in https://opg.optica.org/oe/fulltext.cfm?uri=oe-29-12-17849", action="store_true")
 	parser.add_argument('--zarr-compression', type=str,
@@ -366,7 +367,7 @@ def main():
 			DEN.writeEmptyDEN(ARG.output_mask, dimspec, force=True, elementtype=np.dtype('<u1'))
 	
 	log.info(f"Starting processing file '{ARG.inputFile}' containing {zdim} frames of size {xdim}x{ydim} to produce '{ARG.outputFile}'")
-	log.info(f"Filter size: {ARG.filter_size}, iterations: {ARG.filter_iterations}, zinger algorithm: {ARG.zinger_algorithm}")
+	log.info(f"Filter size: {ARG.filter_size}, iterations: {ARG.filter_iterations}, zinger algorithm: {ARG.zinger_algorithm}, local scale: {ARG.local_scale}, leave dark pixels: {ARG.leave_dark_pixels}, keep input dtype: {ARG.keep_input_dtype}")
 	# Threshold information
 	if ARG.filter_threshold_abs is not None:
 		log.info(f"Applying absolute threshold with value: {ARG.filter_threshold_abs}")
