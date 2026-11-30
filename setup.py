@@ -73,6 +73,7 @@ setup(
             "binDenFile = lautools.scripts.binDenFile:main",
             "selectAngleSequenceForFBP = lautools.scripts.selectAngleSequenceForFBP:main",
             "removeHotPixels = lautools.scripts.removeHotPixels:main",
+            "copyZarrNodes = lautools.scripts.copyZarrNodes:main",
             "createTickFile = lautools.scripts.createTickFile:main",
             "createWorkingDirectoryForMicrotomography = lautools.scripts.createWorkingDirectoryForMicrotomography:main",
             "createWorkingDirectoryForNanotomography = lautools.scripts.createWorkingDirectoryForNanotomography:main",

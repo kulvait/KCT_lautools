@@ -285,9 +285,9 @@ def main():
 	parser.add_argument("--zinger-algorithm", help="Use Zinger correction algorithm described in https://opg.optica.org/oe/fulltext.cfm?uri=oe-29-12-17849", action="store_true")
 	parser.add_argument('--zarr-compression', type=str,
 						choices=['none', 'zstd', 'lz4', 'gzip', 'blosc', 'blosc-blosclz',
-								 'blosc-lz4', 'blosc-lz4hc', 'blosc-snappy', 'blosc-zlib', 'blosc-zstd'],
+								 'blosc-lz4', 'blosc-lz4hc', 'blosc-snappy', 'blosc-zlib', 'blosc-zstd', 'htj2k'],
 						default='blosc-zstd',
-						help="Compression type if output Zarr is used (default: blosc-zstd).")
+						help="Compression type if output Zarr is used (default: blosc-zstd). htj2k: lossless High Throughput JPEG 2000 of integer output (--keep-input-dtype), --zarr-clevel ignored; the mask uses blosc-zstd then.")
 	parser.add_argument('--zarr-clevel', type=int, default=5,
 						help="Compression level if output Zarr is used (default: 5).")
 	parser.add_argument("-j","--threads", default=-1, type=int, help="Number of threads to use. [defaults to -1 which is mp.cpu_count(), 0 without threading]", dest="j")
@@ -341,137 +341,145 @@ def main():
 	
 	frameSize = xdim * ydim
 	totalSize = frameSize * zdim
+	if ARG.zarr_compression == "htj2k" and ":" in ARG.outputFile and not np.issubdtype(outputType, np.integer):
+		parser.error(f"--zarr-compression htj2k needs integer output, not {np.dtype(outputType)}; use --keep-input-dtype with integer input")
 	
-	outputZarStorePath = None
-	if ":" in ARG.outputFile:
-		zarTokens = ARG.outputFile.split(":", 1)
-		outputZarStorePath = zarTokens[0]
-		zarPath = zarTokens[1]
-		if zarPath == "/":
-			zarPath = ""
-		if outputZarStorePath.endswith(".zip") or outputZarStorePath.endswith(".zar"):
-			zarOutputStore = ZARZS.ZipStore(outputZarStorePath, mode="a")  # parallel writes, arrays can be overwritten
-			zarOutputStore._sync_open() # After this fix might be removed https://github.com/zarr-developers/zarr-python/issues/3846
-		else:
-			zarOutputStore = zarr.storage.LocalStore(outputZarStorePath, mode="a")
-		outputIsZarr = True
-		try:
-			outputArray = zarr.open_array(zarOutputStore, mode="r+", path=zarPath)
-			if outputArray.shape != (zdim, ydim, xdim) or outputArray.dtype != outputType:
-				asyncio.run(zarOutputStore.delete(zarPath))
-				log.warning(f"Existing Zarr array in store '{outputZarStorePath}' with path '{zarPath}' has incompatible shape {outputArray.shape} or dtype {outputArray.dtype}, expected shape {(zdim, ydim, xdim)} and dtype {outputType}. It will be overwritten.")	
-				outputArrayExists = False
+	try:
+		outputZarStorePath = None
+		if ":" in ARG.outputFile:
+			zarTokens = ARG.outputFile.split(":", 1)
+			outputZarStorePath = zarTokens[0]
+			zarPath = zarTokens[1]
+			if zarPath == "/":
+				zarPath = ""
+			if outputZarStorePath.endswith(".zip") or outputZarStorePath.endswith(".zar"):
+				zarOutputStore = ZARZS.ZipStore(outputZarStorePath, mode="a")  # parallel writes, arrays can be overwritten
+				zarOutputStore._sync_open() # After this fix might be removed https://github.com/zarr-developers/zarr-python/issues/3846
 			else:
-				log.info(f"Using existing Zarr array in store '{outputZarStorePath}' with path '{zarPath}'")
-				outputArrayExists = True
-		except zarr.errors.ArrayNotFoundError:
-			outputArrayExists = False
-		if not outputArrayExists:
-			log.info(f"Creating Zarr array in store '{outputZarStorePath}' with path '{zarPath}'")
-			codec = ZAR.get_compressor(ARG.zarr_compression, clevel=ARG.zarr_clevel, zarrv2=False, dtype=outputType)
-			outputArray = zarr.create_array(
-					store=zarr.storage.StorePath(zarOutputStore, zarPath),
-					shape=(zdim, ydim, xdim),
-					chunks=(1, ydim, xdim),
-					dtype=outputType,
-					compressors=codec,
-					zarr_format=3,
-					overwrite=True,
-				)
-	else:
-		DEN.writeEmptyDEN(ARG.outputFile, dimspec, force=True, elementtype=outputType)
-	
-	if ARG.output_mask is not None:
-		if ":" in ARG.output_mask:
-			maskZarTokens = ARG.output_mask.split(":", 1)
-			maskZarStorePath = maskZarTokens[0]
-			maskZarPath = maskZarTokens[1]
-			if maskZarPath == "/":
-				maskZarPath = ""
-			if outputZarStorePath is not None and maskZarStorePath == outputZarStorePath:
-				maskZarOutputStore = zarOutputStore
-			else:
-				if maskZarStorePath.endswith(".zip") or maskZarStorePath.endswith(".zar"):
-					maskZarOutputStore = ZARZS.ZipStore(maskZarStorePath, mode="a")
-					maskZarOutputStore._sync_open() # After this fix might be removed https://github.com/zarr-developers/zarr-python/issues/3846
-				else:
-					maskZarOutputStore = zarr.storage.LocalStore(maskZarStorePath, mode="a")
-			maskIsZarr = True
-			log.info(f"Creating Zarr array for mask in store '{maskZarStorePath}' with path '{maskZarPath}'")
+				zarOutputStore = zarr.storage.LocalStore(outputZarStorePath, mode="a")
+			outputIsZarr = True
 			try:
-				maskOutputArray = zarr.open_array(maskZarOutputStore, mode="r+", path=maskZarPath)
-				if maskOutputArray.shape != (zdim, ydim, xdim) or maskOutputArray.dtype != np.uint8:
-					asyncio.run(maskZarOutputStore.delete(maskZarPath))
-					maskOutputArrayExists = False
+				outputArray = zarr.open_array(zarOutputStore, mode="r+", path=zarPath)
+				if outputArray.shape != (zdim, ydim, xdim) or outputArray.dtype != outputType:
+					asyncio.run(zarOutputStore.delete(zarPath))
+					log.warning(f"Existing Zarr array in store '{outputZarStorePath}' with path '{zarPath}' has incompatible shape {outputArray.shape} or dtype {outputArray.dtype}, expected shape {(zdim, ydim, xdim)} and dtype {outputType}. It will be overwritten.")	
+					outputArrayExists = False
 				else:
-					log.info(f"Using existing Zarr array for mask in store '{maskZarStorePath}' with path '{maskZarPath}'")
-					maskOutputArrayExists = True
+					log.info(f"Using existing Zarr array in store '{outputZarStorePath}' with path '{zarPath}'")
+					outputArrayExists = True
 			except zarr.errors.ArrayNotFoundError:
-				maskOutputArrayExists = False
-				log.info(f"No existing Zarr array for mask found in store '{maskZarStorePath}' with path '{maskZarPath}', will create new one.")
-			if not maskOutputArrayExists:
-					codec = ZAR.get_compressor(ARG.zarr_compression, clevel=ARG.zarr_clevel, zarrv2=False, dtype=np.uint8)
-					maskOutputArray = zarr.create_array(
-							store=zarr.storage.StorePath(maskZarOutputStore, maskZarPath),
-							shape=(zdim, ydim, xdim),
-							chunks=(1, ydim, xdim),
-							dtype=np.uint8,
-							compressors=codec,
-							zarr_format=3,
-							overwrite=True,
-						)
-			if maskOutputArray.shape != (zdim, ydim, xdim) or maskOutputArray.dtype != np.uint8:
-				raise ValueError(f"Mask Zarr array at '{maskZarStorePath}:{maskZarPath}' has incompatible shape {maskOutputArray.shape} or dtype {maskOutputArray.dtype}, expected shape {(zdim, ydim, xdim)} and dtype uint8.")
+				outputArrayExists = False
+			if not outputArrayExists:
+				log.info(f"Creating Zarr array in store '{outputZarStorePath}' with path '{zarPath}'")
+				if ARG.zarr_compression == "htj2k":
+					codec = ZAR.get_compressor("htj2k", clevel=0, zarrv2=False, dtype=outputType)  # clevel 0 lossless
+				else:
+					codec = ZAR.get_compressor(ARG.zarr_compression, clevel=ARG.zarr_clevel, zarrv2=False, dtype=outputType)
+				outputArray = zarr.create_array(
+						store=zarr.storage.StorePath(zarOutputStore, zarPath),
+						shape=(zdim, ydim, xdim),
+						chunks=(1, ydim, xdim),
+						dtype=outputType,
+						**ZAR.codec_arguments(codec),  # an image codec is the serializer
+						zarr_format=3,
+						overwrite=True,
+					)
 		else:
-			DEN.writeEmptyDEN(ARG.output_mask, dimspec, force=True, elementtype=np.dtype('<u1'))
+			DEN.writeEmptyDEN(ARG.outputFile, dimspec, force=True, elementtype=outputType)
 	
-	log.info(f"Starting processing file '{ARG.inputFile}' containing {zdim} frames of size {xdim}x{ydim} to produce '{ARG.outputFile}'")
-	if ARG.method == "temporal":
-		log.info(f"Temporal method: window {ARG.temporal_window}, threshold {ARG.temporal_threshold_sigma} sigma, grow {ARG.temporal_grow_sigma} sigma, tolerance {ARG.temporal_tolerance}; spatial fallback:")
-	log.info(f"Filter size: {ARG.filter_size}, iterations: {ARG.filter_iterations}, zinger algorithm: {ARG.zinger_algorithm}, local scale: {ARG.local_scale}, leave dark pixels: {ARG.leave_dark_pixels}, keep input dtype: {ARG.keep_input_dtype}")
-	# Threshold information
-	if ARG.filter_threshold_abs is not None:
-		log.info(f"Applying absolute threshold with value: {ARG.filter_threshold_abs}")
-	if ARG.filter_threshold_rel is not None:
-		log.info(f"Applying relative threshold with value: {ARG.filter_threshold_rel}")
-	if ARG.filter_threshold_abs_sigma is not None:
-		log.info(f"Applying absolute threshold based on {ARG.filter_threshold_abs_sigma} standard deviations.")
-	if ARG.filter_threshold_rel_sigma is not None:
-		log.info(f"Applying relative threshold based on {ARG.filter_threshold_rel_sigma} standard deviations.")
-	if ARG.filter_threshold_loc is not None:
-		log.info(f"Applying local threshold with value: {ARG.filter_threshold_loc}")
-	if ARG.filter_threshold_loc_sigma is not None:
-		log.info(f"Applying local threshold based on {ARG.filter_threshold_loc_sigma} standard deviations.")
+		if ARG.output_mask is not None:
+			if ":" in ARG.output_mask:
+				maskZarTokens = ARG.output_mask.split(":", 1)
+				maskZarStorePath = maskZarTokens[0]
+				maskZarPath = maskZarTokens[1]
+				if maskZarPath == "/":
+					maskZarPath = ""
+				if outputZarStorePath is not None and maskZarStorePath == outputZarStorePath:
+					maskZarOutputStore = zarOutputStore
+				else:
+					if maskZarStorePath.endswith(".zip") or maskZarStorePath.endswith(".zar"):
+						maskZarOutputStore = ZARZS.ZipStore(maskZarStorePath, mode="a")
+						maskZarOutputStore._sync_open() # After this fix might be removed https://github.com/zarr-developers/zarr-python/issues/3846
+					else:
+						maskZarOutputStore = zarr.storage.LocalStore(maskZarStorePath, mode="a")
+				maskIsZarr = True
+				log.info(f"Creating Zarr array for mask in store '{maskZarStorePath}' with path '{maskZarPath}'")
+				try:
+					maskOutputArray = zarr.open_array(maskZarOutputStore, mode="r+", path=maskZarPath)
+					if maskOutputArray.shape != (zdim, ydim, xdim) or maskOutputArray.dtype != np.uint8:
+						asyncio.run(maskZarOutputStore.delete(maskZarPath))
+						maskOutputArrayExists = False
+					else:
+						log.info(f"Using existing Zarr array for mask in store '{maskZarStorePath}' with path '{maskZarPath}'")
+						maskOutputArrayExists = True
+				except zarr.errors.ArrayNotFoundError:
+					maskOutputArrayExists = False
+					log.info(f"No existing Zarr array for mask found in store '{maskZarStorePath}' with path '{maskZarPath}', will create new one.")
+				if not maskOutputArrayExists:
+						maskCompression = "blosc-zstd" if ARG.zarr_compression == "htj2k" else ARG.zarr_compression
+						codec = ZAR.get_compressor(maskCompression, clevel=ARG.zarr_clevel, zarrv2=False, dtype=np.uint8)
+						maskOutputArray = zarr.create_array(
+								store=zarr.storage.StorePath(maskZarOutputStore, maskZarPath),
+								shape=(zdim, ydim, xdim),
+								chunks=(1, ydim, xdim),
+								dtype=np.uint8,
+								**ZAR.codec_arguments(codec),
+								zarr_format=3,
+								overwrite=True,
+							)
+				if maskOutputArray.shape != (zdim, ydim, xdim) or maskOutputArray.dtype != np.uint8:
+					raise ValueError(f"Mask Zarr array at '{maskZarStorePath}:{maskZarPath}' has incompatible shape {maskOutputArray.shape} or dtype {maskOutputArray.dtype}, expected shape {(zdim, ydim, xdim)} and dtype uint8.")
+			else:
+				DEN.writeEmptyDEN(ARG.output_mask, dimspec, force=True, elementtype=np.dtype('<u1'))
 	
-	if ARG.j < 0:
-		ARG.j = multiprocessing.cpu_count()
-		log.info("Starting threadpool of %d threads, optimal value multiprocessing.cpu_count()"%(ARG.j))
-	elif ARG.j == 0:
-		log.info("No threading will be used ARG.j=0.")
-	else:
-		log.info("Starting threadpool of %d threads, optimal value multiprocessing.cpu_count()=%d"%(ARG.j, multiprocessing.cpu_count()))
+		log.info(f"Starting processing file '{ARG.inputFile}' containing {zdim} frames of size {xdim}x{ydim} to produce '{ARG.outputFile}'")
+		if ARG.method == "temporal":
+			log.info(f"Temporal method: window {ARG.temporal_window}, threshold {ARG.temporal_threshold_sigma} sigma, grow {ARG.temporal_grow_sigma} sigma, tolerance {ARG.temporal_tolerance}; spatial fallback:")
+		log.info(f"Filter size: {ARG.filter_size}, iterations: {ARG.filter_iterations}, zinger algorithm: {ARG.zinger_algorithm}, local scale: {ARG.local_scale}, leave dark pixels: {ARG.leave_dark_pixels}, keep input dtype: {ARG.keep_input_dtype}")
+		# Threshold information
+		if ARG.filter_threshold_abs is not None:
+			log.info(f"Applying absolute threshold with value: {ARG.filter_threshold_abs}")
+		if ARG.filter_threshold_rel is not None:
+			log.info(f"Applying relative threshold with value: {ARG.filter_threshold_rel}")
+		if ARG.filter_threshold_abs_sigma is not None:
+			log.info(f"Applying absolute threshold based on {ARG.filter_threshold_abs_sigma} standard deviations.")
+		if ARG.filter_threshold_rel_sigma is not None:
+			log.info(f"Applying relative threshold based on {ARG.filter_threshold_rel_sigma} standard deviations.")
+		if ARG.filter_threshold_loc is not None:
+			log.info(f"Applying local threshold with value: {ARG.filter_threshold_loc}")
+		if ARG.filter_threshold_loc_sigma is not None:
+			log.info(f"Applying local threshold based on {ARG.filter_threshold_loc_sigma} standard deviations.")
 	
-	# tasks: single frames, consecutive frames for the temporal method (each read once per chunk, the
-	# window - 1 frames on each side of a chunk twice)
-	if ARG.method == "temporal":
-		chunk = max(16, -(-zdim // max(ARG.j, 1)))
-		tasks = [(processChunk, (ARG, k0, min(k0 + chunk, zdim))) for k0 in range(0, zdim, chunk)]
-	else:
-		tasks = [(processFrame, (ARG, k)) for k in range(zdim)]
-	results = []
-	if ARG.j == 0:
-		for fn, args in tasks:
-			results.append(FakeAsyncResult(fn(*args)))
-	else:
-		lock = Lock()
-		tp = Pool(processes=ARG.j, initializer=init_worker, initargs=(lock,))
-		for fn, args in tasks:
-			results.append(tp.apply_async(fn, args=args))
-		tp.close()
-		tp.join()
-	# complete the zip stores (each once; the mask may share the store of the output)
-	for store in {id(s): s for s in (zarOutputStore, maskZarOutputStore) if isinstance(s, zarr.storage.ZipStore)}.values():
-		store.close()
+		if ARG.j < 0:
+			ARG.j = multiprocessing.cpu_count()
+			log.info("Starting threadpool of %d threads, optimal value multiprocessing.cpu_count()"%(ARG.j))
+		elif ARG.j == 0:
+			log.info("No threading will be used ARG.j=0.")
+		else:
+			log.info("Starting threadpool of %d threads, optimal value multiprocessing.cpu_count()=%d"%(ARG.j, multiprocessing.cpu_count()))
+	
+		# tasks: single frames, consecutive frames for the temporal method (each read once per chunk, the
+		# window - 1 frames on each side of a chunk twice)
+		if ARG.method == "temporal":
+			chunk = max(16, -(-zdim // max(ARG.j, 1)))
+			tasks = [(processChunk, (ARG, k0, min(k0 + chunk, zdim))) for k0 in range(0, zdim, chunk)]
+		else:
+			tasks = [(processFrame, (ARG, k)) for k in range(zdim)]
+		results = []
+		if ARG.j == 0:
+			for fn, args in tasks:
+				results.append(FakeAsyncResult(fn(*args)))
+		else:
+			lock = Lock()
+			tp = Pool(processes=ARG.j, initializer=init_worker, initargs=(lock,))
+			for fn, args in tasks:
+				results.append(tp.apply_async(fn, args=args))
+			tp.close()
+			tp.join()
+	finally:
+		# complete the zip stores also after an error, a zip store left open can not be opened (each once; the mask may share the store of the output)
+		for store in {id(s): s for s in (zarOutputStore, maskZarOutputStore) if isinstance(s, zarr.storage.ZipStore)}.values():
+			store.close()
 	
 	errors = []
 	fallback_frames = []
