@@ -161,11 +161,8 @@ def processFrame(ARG, k):
 			f = inputArray[k]
 		else:
 			f = DEN.getFrame(ARG.inputFile, k)
-		f_filtered, f_corrupted_pixel, corrected_pixels = remove_hot_pixels(frame=f, iterations=ARG.filter_iterations, filter_size=ARG.filter_size, correct_threshold_abs_sigma=ARG.filter_threshold_abs_sigma, correct_threshold_abs=ARG.filter_threshold_abs, correct_threshold_rel_sigma=ARG.filter_threshold_rel_sigma, correct_threshold_rel=ARG.filter_threshold_rel, correct_threshold_local=ARG.filter_threshold_loc, correct_threshold_local_sigma=ARG.filter_threshold_loc_sigma, zinger_algorithm=ARG.zinger_algorithm, leave_dark_pixels=ARG.leave_dark_pixels)
-		if np.issubdtype(outputType, np.integer):  # round, astype would truncate (--keep-input-dtype)
-			info = np.iinfo(outputType)
-			f_filtered = np.clip(np.rint(f_filtered), info.min, info.max)
-		f_filtered = f_filtered.astype(outputType)
+		f_filtered, f_corrupted_pixel, corrected_pixels = remove_hot_pixels(frame=f, iterations=ARG.filter_iterations, filter_size=ARG.filter_size, correct_threshold_abs_sigma=ARG.filter_threshold_abs_sigma, correct_threshold_abs=ARG.filter_threshold_abs, correct_threshold_rel_sigma=ARG.filter_threshold_rel_sigma, correct_threshold_rel=ARG.filter_threshold_rel, correct_threshold_local=ARG.filter_threshold_loc, correct_threshold_local_sigma=ARG.filter_threshold_loc_sigma, zinger_algorithm=ARG.zinger_algorithm, leave_dark_pixels=ARG.leave_dark_pixels, keep_dtype=ARG.keep_input_dtype)
+		f_filtered = f_filtered.astype(outputType)  # already outputType with --keep-input-dtype
 		f_corrupted_pixel = f_corrupted_pixel.astype(np.uint8)
 		# Write (locked)
 		if outputIsZarr == True:

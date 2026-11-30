@@ -87,16 +87,19 @@ def delete_large_components(mask: np.ndarray, max_size: int) -> np.ndarray:
 #    leave_dark_pixels : bool
 #        Correct only pixels brighter than the filtered frame (hot pixels, zingers) and leave darker
 #        ones, e.g. dark texture; by default both (darker ones may be defective pixel readings).
+#    keep_dtype : bool
+#        Return the cleaned frame in the dtype of frame (integers rounded to nearest and clipped to
+#        the range of the dtype; smaller storage) instead of float32; computed in float32 either way.
 #
 #    Returns
 #    -------
 #    cleaned_frame : np.ndarray
-#        Filtered frame with hot pixels corrected.
+#        Filtered frame with hot pixels corrected, float32 (dtype of frame with keep_dtype).
 #    mask : np.ndarray (bool)
 #        Boolean mask of corrected pixels.
 #    corrected_pixel_count : int
 #        Total number of corrected pixels in the frame.
-def remove_hot_pixels(frame, iterations, filter_size, correct_threshold_abs_sigma=None, correct_threshold_abs=None, correct_threshold_rel_sigma=None, correct_threshold_rel=None, correct_threshold_local=None, correct_threshold_local_sigma=None, zinger_algorithm=False, filter_large_components=False, large_component_minpixcount=10, epsilon=1e-6, leave_dark_pixels=False):
+def remove_hot_pixels(frame, iterations, filter_size, correct_threshold_abs_sigma=None, correct_threshold_abs=None, correct_threshold_rel_sigma=None, correct_threshold_rel=None, correct_threshold_local=None, correct_threshold_local_sigma=None, zinger_algorithm=False, filter_large_components=False, large_component_minpixcount=10, epsilon=1e-6, leave_dark_pixels=False, keep_dtype=False):
 	"""Detect and correct hot pixels in a 2D image frame using median or Zinger filtering."""
 	if all(t is None for t in (correct_threshold_abs_sigma, correct_threshold_abs, correct_threshold_rel_sigma,
 							   correct_threshold_rel, correct_threshold_local, correct_threshold_local_sigma)):
@@ -162,4 +165,9 @@ def remove_hot_pixels(frame, iterations, filter_size, correct_threshold_abs_sigm
 		mask_corrupted_pixel = delete_large_components(mask_corrupted_pixel, large_component_minpixcount)
 		xi[mask_corrupted_pixel == False] = frame[mask_corrupted_pixel == False]
 	corrected_pixel_count = int(mask_corrupted_pixel.sum())
+	if keep_dtype and xi.dtype != frame.dtype:
+		if np.issubdtype(frame.dtype, np.integer):  # round to nearest, astype would truncate
+			info = np.iinfo(frame.dtype)
+			xi = np.clip(np.rint(xi), info.min, info.max)
+		xi = xi.astype(frame.dtype)
 	return xi, mask_corrupted_pixel, corrected_pixel_count
